@@ -155,6 +155,11 @@ class Teleop:
         frontend_dir (str | list[tuple[str, str]], optional): The directory
             containing the frontend assets, or a list of route prefix and
             frontend directory pairs. Defaults to THIS_DIR.
+        offset_user_orientation (float, optional): Yaw in radians from the
+            operator's frame into the robot base frame. Defaults to 0.
+        offset_user_rotation (array-like, optional): A full 3x3 rotation from
+            the operator's frame into the robot base frame, for a base that is
+            also tilted. It replaces offset_user_orientation. Defaults to None.
     """
 
     def __init__(
@@ -168,6 +173,7 @@ class Teleop:
         current_pose_provider=None,
         pose_jump_linear_tolerance=0.05,
         pose_jump_angular_tolerance=math.radians(35),
+        offset_user_rotation=None,
     ):
         self.__logger = logging.getLogger("teleop")
         self.__logger.setLevel(logging.INFO)
@@ -195,7 +201,17 @@ class Teleop:
             t3d.euler.euler2mat(*natural_phone_orientation_euler),
             [1, 1, 1],
         )
-        self.__offset_user_orientation = t3d.affines.compose([0, 0, 0], t3d.euler.euler2mat(0, 0, offset_user_orientation), [1, 1, 1])
+        # A full 3x3 rotation from the operator's frame into the robot base frame
+        # (for example a tilted base) replaces the yaw-only offset_user_orientation.
+        if offset_user_rotation is None:
+            user_rotation = t3d.euler.euler2mat(0, 0, offset_user_orientation)
+        else:
+            user_rotation = np.asarray(offset_user_rotation, dtype=float)
+            if user_rotation.shape != (3, 3) or not np.all(np.isfinite(user_rotation)):
+                raise ValueError("offset_user_rotation must be a finite 3x3 rotation matrix")
+            if not np.allclose(user_rotation @ user_rotation.T, np.eye(3), atol=1e-6) or np.linalg.det(user_rotation) < 0:
+                raise ValueError("offset_user_rotation must be a proper rotation matrix")
+        self.__offset_user_orientation = t3d.affines.compose([0, 0, 0], user_rotation, [1, 1, 1])
 
         self.__frontend_mounts = self.__normalize_frontend_mounts(frontend_dir)
 
