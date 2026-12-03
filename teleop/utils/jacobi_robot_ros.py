@@ -20,54 +20,43 @@ class JacobiRobotROS(JacobiRobot):
         joint_names: Optional[List[str]] = None,
         joint_state_topic: str = "/joint_states",
         position_command_topic: str = "/joint_trajectory",
-        max_linear_vel: float = 0.4,
-        max_angular_vel: float = 0.9,
-        max_linear_acc: float = 3.0,
-        max_angular_acc: float = 6.0,
         max_joint_vel: float = 5.0,
-        min_linear_vel: float = 0.03,
-        min_angular_vel: float = 0.1,
+        max_joint_acc: float = 10.0,
+        max_joint_jerk: float = 100.0,
         linear_gain: float = 5.0,
         angular_gain: float = 1.0,
     ):
         """
-        Initialize ROS 2-enabled Jacobian robot.
+        Load the robot from *robot_description_topic* and command it over ROS 2 topics.
+
+        Blocks until the robot description arrives. Every servo and twist step publishes
+        the resulting joint positions to *position_command_topic*.
 
         Args:
-            node: ROS 2 node instance
-            robot_description_topic: Topic for robot description (URDF)
-            ee_link: End-effector frame name
-            joint_names: List of joint names (if None, will be extracted from URDF)
-            joint_state_topic: Topic for joint states
-            position_command_topic: Topic for position commands
-            velocity_command_topic: Topic for velocity commands
-            max_linear_vel: Maximum linear velocity
-            max_angular_vel: Maximum angular velocity
-            max_linear_acc: Maximum linear acceleration
-            max_angular_acc: Maximum angular acceleration
-            max_joint_vel: Maximum joint velocity
-            min_linear_vel: Minimum linear velocity
-            min_angular_vel: Minimum angular velocity
-            linear_gain: Linear gain for control
-            angular_gain: Angular gain for control
+            node: ROS 2 node that owns the subscriptions and the publisher.
+            robot_description_topic: Topic that latches the URDF.
+            ee_link: End-effector frame name.
+            joint_names: Joints to read and command. Defaults to every joint of the URDF.
+            joint_state_topic: Topic of the measured joint states.
+            position_command_topic: Topic the joint trajectory commands are published to.
+            max_joint_vel: Maximum joint velocity, in rad/s.
+            max_joint_acc: Maximum joint acceleration of `servo_to_joint_positions`.
+            max_joint_jerk: Maximum joint jerk of `servo_to_joint_positions`.
+            linear_gain: Proportional gain on the position error, in 1/s.
+            angular_gain: Proportional gain on the orientation error, in 1/s.
         """
 
         self.node = node
         urdf_path = self.__get_robot_description_from_topic(robot_description_topic)
 
-        # Initialize JacobiRobot
         super().__init__(
             urdf_path,
             ee_link,
-            max_linear_vel,
-            max_angular_vel,
-            max_linear_acc,
-            max_angular_acc,
-            max_joint_vel,
-            min_linear_vel,
-            min_angular_vel,
-            linear_gain,
-            angular_gain,
+            max_joint_vel=max_joint_vel,
+            linear_gain=linear_gain,
+            angular_gain=angular_gain,
+            max_joint_acc=max_joint_acc,
+            max_joint_jerk=max_joint_jerk,
         )
 
         self.joint_states_received = False
@@ -201,6 +190,27 @@ class JacobiRobotROS(JacobiRobot):
                 "Failed to compute joint positions for target pose"
             )
             return False
+
+        self.__send_joint_trajectory_topic(duration=dt)
+        return reached
+
+    def servo_to_joint_positions(
+        self,
+        target_joint_positions,
+        dt: float = 0.1,
+        joint_tol: float = 1e-4,
+        max_joint_vel: float = None,
+        max_joint_acc: float = None,
+        max_joint_jerk: float = None,
+    ) -> bool:
+        reached = super().servo_to_joint_positions(
+            target_joint_positions,
+            dt=dt,
+            joint_tol=joint_tol,
+            max_joint_vel=max_joint_vel,
+            max_joint_acc=max_joint_acc,
+            max_joint_jerk=max_joint_jerk,
+        )
 
         self.__send_joint_trajectory_topic(duration=dt)
         return reached

@@ -136,7 +136,7 @@ A Pinocchio-based servoing and kinematics for robotic manipulators.
 
 **Key Features:**
 - Forward/inverse kinematics using Pinocchio
-- Pose-based servo control with velocity/acceleration limits  
+- Pose-based servo control within the joint velocity limits
 - Real-time 3D visualization
 - Joint-level control and monitoring
 
