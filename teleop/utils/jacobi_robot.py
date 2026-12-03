@@ -54,12 +54,10 @@ class JacobiRobot:
         self.data = self.model.createData()
         self.data_tmp = self.model.createData()
 
-        # Get end-effector frame ID
-        try:
-            self.ee_frame_id = self.model.getFrameId(ee_link)
-        except RuntimeError:
-            print(f"Warning: Frame '{ee_link}' not found. Using frame 0.")
-            self.ee_frame_id = 0
+        if not self.model.existFrame(ee_link):
+            raise ValueError(f"Frame '{ee_link}' not found in the robot model.")
+        self.ee_frame_id = self.model.getFrameId(ee_link)
+        self.__kinematics_joint_positions = None
 
         # Robot state
         self.q = pin.neutral(self.model)  # Joint positions
@@ -78,22 +76,12 @@ class JacobiRobot:
         self.linear_gain = linear_gain
         self.angular_gain = angular_gain
 
-        # Control gains - REDUCED for stability
-        self.damping = 1e-4  # Increased damping for stability
-
-        # IK regularization parameters
-        self.joint_regularization = 0.01  # Joint position regularization weight
-        self.velocity_regularization = 0.001  # Joint velocity regularization weight
-        self.manipulability_threshold = (
-            0.01  # Threshold for manipulability-based regularization
-        )
-        self.desired_joint_config = pin.neutral(
-            self.model
-        ).copy()  # Target joint configuration for regularization
-
-        # Previous velocities for acceleration limiting
-        self.prev_linear_vel = np.zeros(3)
-        self.prev_angular_vel = np.zeros(3)
+        # Inverse kinematics regularization, see set_regularization_params
+        self.damping = 0.02
+        self.velocity_regularization = 0.001
+        self.manipulability_threshold = 0.001
+        self.joint_regularization = 0.01
+        self.desired_joint_config = pin.neutral(self.model).copy()
 
         # Visualization
         self.fig = None
@@ -101,10 +89,14 @@ class JacobiRobot:
         self.visualizing = False
 
     def __update_kinematics(self):
-        """Update all kinematic quantities."""
-        pin.forwardKinematics(self.model, self.data, self.q)
-        pin.framesForwardKinematics(self.model, self.data, self.q)
+        """Update frame placements and joint Jacobians, unless the joints have not moved."""
+        if self.__kinematics_joint_positions is not None and np.array_equal(
+            self.q, self.__kinematics_joint_positions
+        ):
+            return
         pin.computeJointJacobians(self.model, self.data, self.q)
+        pin.updateFramePlacements(self.model, self.data)
+        self.__kinematics_joint_positions = np.array(self.q, dtype=float)
 
     def get_ee_pose(self, joint_positions_dict: dict = None) -> np.ndarray:
         """Get current end-effector pose as 4x4 transformation matrix."""
@@ -127,16 +119,8 @@ class JacobiRobot:
         se3_pose = self.data_tmp.oMf[self.ee_frame_id]
         return se3_to_matrix(se3_pose)
 
-    def __get_ee_velocity(self) -> np.ndarray:
-        """Get current end-effector velocity."""
-        self.__update_kinematics()
-        J = pin.getFrameJacobian(
-            self.model, self.data, self.ee_frame_id, pin.ReferenceFrame.LOCAL
-        )
-        return J @ self.dq
-
     def __compute_jacobian(self) -> np.ndarray:
-        """Compute end-effector Jacobian."""
+        """Compute the end-effector Jacobian, expressed in the end-effector frame."""
         self.__update_kinematics()
         return pin.getFrameJacobian(
             self.model, self.data, self.ee_frame_id, pin.ReferenceFrame.LOCAL
@@ -148,29 +132,24 @@ class JacobiRobot:
         angular_velocity_rpy: np.ndarray,
         dt: float = 0.01,
     ) -> bool:
-        # Move the end-effector with a given twist (velocity and angular velocity).
-        J = self.__compute_jacobian()
-        # Create desired spatial velocity vector
-        desired_spatial_vel = np.concatenate([linear_velocity, angular_velocity_rpy])
+        """
+        Move the end-effector for one step with a twist given in its own frame.
 
-        # Use regularized pseudo-inverse
-        J_pinv, joint_bias = self.__compute_regularized_jacobian_pinv(J)
-        joint_velocities = J_pinv @ desired_spatial_vel + joint_bias
+        The motion slows down, keeping its direction, when a joint would exceed its
+        velocity limit.
 
-        # Apply joint velocity limits
-        for i in range(len(joint_velocities)):
-            if i < len(self.dq_max) and self.dq_max[i] > 0:
-                joint_velocities[i] = np.clip(
-                    joint_velocities[i], -self.dq_max[i], self.dq_max[i]
-                )
-            else:
-                # Default velocity limit if not specified
-                joint_velocities[i] = np.clip(joint_velocities[i], -2.0, 2.0)
-        # Check for excessive velocities (safety)
-        if np.max(np.abs(joint_velocities)) > self.max_joint_vel:
-            print("Warning: Excessive joint velocities detected, stopping!")
-            return False
-        # Update robot state
+        Args:
+            linear_velocity: Linear velocity in the end-effector frame, in m/s.
+            angular_velocity_rpy: Angular velocity in the end-effector frame, in rad/s.
+            dt: Time step for numerical integration.
+
+        Returns:
+            bool: Always True.
+        """
+        desired_twist = np.concatenate([linear_velocity, angular_velocity_rpy])
+        joint_velocities = self.__solve_joint_velocities(
+            self.__compute_jacobian(), desired_twist
+        )
         self.update_state(joint_velocities, dt=dt)
         return True
 
@@ -182,67 +161,45 @@ class JacobiRobot:
         angular_tol: float = 0.005,
     ) -> bool:
         """
-        Compute joint velocities for servoing to target pose with velocity/acceleration limits.
+        Move the end-effector one step toward *target_pose*.
+
+        Call it every *dt* seconds, with a fixed or a moving target. The step is
+        proportional to the pose error and is never longer than the error itself. A far
+        target is approached at the joint velocity limits. Near a singularity, tracking
+        accuracy is traded for bounded joint motion.
 
         Args:
-            target_pose: 4x4 transformation matrix representing desired pose
-            dt: Time step for numerical integration
-            linear_tol: Linear position tolerance
-            angular_tol: Angular orientation tolerance
+            target_pose: 4x4 transformation matrix of the desired pose in the base frame.
+            dt: Time step for numerical integration.
+            linear_tol: Linear position tolerance, in meters.
+            angular_tol: Angular orientation tolerance, in radians.
 
         Returns:
-            bool: True if target pose is reached, False otherwise
+            bool: True if the target pose is reached after this step.
         """
-        # Get current pose
-        current_pose = self.get_ee_pose()
+        if dt <= 0:
+            raise ValueError("dt must be greater than zero.")
 
-        # Compute pose error in SE(3)
-        error_T = matrix_inverse(current_pose) @ target_pose
-        error_vector = matrix_log(error_T)
+        pose_error = matrix_log(matrix_inverse(self.get_ee_pose()) @ target_pose)
 
-        # Extract linear and angular errors
-        linear_error = error_vector[:3]
-        angular_error = error_vector[3:]
-
-        # Desired twist with adaptive proportional control
-        desired_linear_vel = self.linear_gain * linear_error
-        desired_angular_vel = self.angular_gain * angular_error
-
-        # Store for next iteration
-        self.prev_linear_vel = desired_linear_vel.copy()
-        self.prev_angular_vel = desired_angular_vel.copy()
-
-        # Combine into desired spatial velocity
-        desired_spatial_vel = np.concatenate([desired_linear_vel, desired_angular_vel])
-
-        # Compute joint velocities using regularized pseudo-inverse
-        J = self.__compute_jacobian()
-
-        # Use regularized pseudo-inverse with multiple regularization terms
-        J_pinv, joint_bias = self.__compute_regularized_jacobian_pinv(J)
-        joint_velocities = J_pinv @ desired_spatial_vel + joint_bias
-
-        # A step that needs a joint faster than max_joint_vel moves in the same
-        # joint-space direction with the fastest joint at max_joint_vel. Skipping
-        # it would leave the state where it is while the target moves on, so the
-        # error would only grow and every later step would be skipped too.
-        peak_joint_velocity = np.max(np.abs(joint_velocities))
-        if peak_joint_velocity > self.max_joint_vel:
-            joint_velocities = joint_velocities * (
-                self.max_joint_vel / peak_joint_velocity
-            )
-
-        # Update robot state
+        # A gain above 1 / dt would step past the target and oscillate.
+        desired_twist = np.concatenate(
+            [
+                min(self.linear_gain, 1.0 / dt) * pose_error[:3],
+                min(self.angular_gain, 1.0 / dt) * pose_error[3:],
+            ]
+        )
+        joint_velocities = self.__solve_joint_velocities(
+            self.__compute_jacobian(), desired_twist
+        )
         self.update_state(joint_velocities, dt)
 
-        # Check convergence
         current_pose = self.get_ee_pose()
         position_error = np.linalg.norm(current_pose[:3, 3] - target_pose[:3, 3])
         orientation_error = np.linalg.norm(
-            pin.log(matrix_inverse(current_pose) @ target_pose).vector[3:]
+            pin.log3(current_pose[:3, :3].T @ target_pose[:3, :3])
         )
-        reached = position_error < linear_tol and orientation_error < angular_tol
-        return reached
+        return bool(position_error < linear_tol and orientation_error < angular_tol)
 
     def servo_to_joint_positions(
         self,
@@ -531,56 +488,63 @@ class JacobiRobot:
         if np.any(above_limits):
             raise ValueError("target_joint_positions are above the robot joint limits.")
 
-    def __compute_regularized_jacobian_pinv(self, J: np.ndarray) -> np.ndarray:
+    def __solve_joint_velocities(
+        self, jacobian: np.ndarray, desired_twist: np.ndarray
+    ) -> np.ndarray:
         """
-        Compute regularized pseudo-inverse of Jacobian with multiple regularization terms.
+        Solve for the joint velocities that realize *desired_twist*.
+
+        The result is scaled down as a whole to respect the joint velocity limits, which
+        keeps the direction of the end-effector motion.
 
         Args:
-            J: Jacobian matrix
+            jacobian: End-effector Jacobian, in the frame of *desired_twist*.
+            desired_twist: Linear and angular end-effector velocity.
 
         Returns:
-            Regularized pseudo-inverse of Jacobian
+            Joint velocities.
         """
-        n_joints = J.shape[1]
+        pseudo_inverse = self.__compute_damped_pseudo_inverse(jacobian)
+        null_space_projector = np.eye(jacobian.shape[1]) - pseudo_inverse @ jacobian
+        posture_velocities = self.joint_regularization * (
+            self.desired_joint_config - self.q
+        )
+        joint_velocities = (
+            pseudo_inverse @ desired_twist + null_space_projector @ posture_velocities
+        )
 
-        # Compute manipulability measure
-        manipulability = np.sqrt(np.linalg.det(J @ J.T))
+        max_velocities = self.__joint_velocity_limits(self.max_joint_vel)
+        overspeed_ratio = np.max(np.abs(joint_velocities) / max_velocities)
+        if overspeed_ratio > 1.0:
+            joint_velocities /= overspeed_ratio
+        return joint_velocities
 
-        # Adaptive damping based on manipulability
-        adaptive_damping = self.damping
+    def __compute_damped_pseudo_inverse(self, jacobian: np.ndarray) -> np.ndarray:
+        """
+        Compute the damped least-squares pseudo-inverse of *jacobian*.
+
+        The damping grows as the manipulability falls below the threshold, which bounds
+        the joint velocities near a singularity at the cost of tracking accuracy there.
+        """
+        left_vectors, singular_values, right_vectors_transposed = np.linalg.svd(
+            jacobian, full_matrices=False
+        )
+        manipulability = np.prod(singular_values)
+
+        squared_damping = self.velocity_regularization
         if manipulability < self.manipulability_threshold:
-            # Increase damping near singularities
-            damping_factor = self.manipulability_threshold / (manipulability + 1e-8)
-            adaptive_damping = self.damping * min(damping_factor, 10.0)
+            closeness_to_singularity = (
+                1.0 - manipulability / self.manipulability_threshold
+            )
+            squared_damping += self.damping * closeness_to_singularity**2
 
-        # Joint position regularization (bias towards desired joint configuration)
-        joint_position_error = self.q - self.desired_joint_config
-        W_joint = np.eye(n_joints) * self.joint_regularization
-
-        # Joint velocity regularization (bias towards zero velocity)
-        W_velocity = np.eye(n_joints) * self.velocity_regularization
-
-        # Combined regularization matrix
-        W_reg = W_joint + W_velocity
-
-        # Damped least squares with regularization
-        # J_pinv = (J^T J + λI + W_reg)^(-1) J^T
-        JTJ = J.T @ J
-        regularization_matrix = adaptive_damping * np.eye(n_joints) + W_reg
-
-        try:
-            # Primary method: Regularized normal equation
-            J_pinv = np.linalg.solve(JTJ + regularization_matrix, J.T)
-        except np.linalg.LinAlgError:
-            # Fallback: SVD-based regularized pseudo-inverse
-            U, s, Vt = np.linalg.svd(J, full_matrices=False)
-            s_reg = s / (s**2 + adaptive_damping)  # Regularized singular values
-            J_pinv = Vt.T @ np.diag(s_reg) @ U.T
-
-        # Add joint position bias term
-        joint_bias = -self.joint_regularization * joint_position_error
-
-        return J_pinv, joint_bias
+        # Keeps an exactly singular direction at zero when all damping is turned off.
+        damped_inverse_singular_values = singular_values / np.maximum(
+            singular_values**2 + squared_damping, 1e-12
+        )
+        return (
+            right_vectors_transposed.T * damped_inverse_singular_values
+        ) @ left_vectors.T
 
     def set_regularization_params(
         self,
@@ -591,14 +555,20 @@ class JacobiRobot:
         desired_joint_config: np.ndarray = None,
     ):
         """
-        Set IK regularization parameters.
+        Set the inverse kinematics regularization parameters. None keeps a value.
 
         Args:
-            joint_regularization: Weight for joint position regularization (bias towards desired config)
-            velocity_regularization: Weight for joint velocity regularization (bias towards zero)
-            manipulability_threshold: Threshold for manipulability-based adaptive damping
-            damping: Base damping factor for singularity avoidance
-            desired_joint_config: Target joint configuration for regularization (bias towards these angles)
+            joint_regularization: Gain in 1/s that pulls the joints toward
+                *desired_joint_config*, using only motion that does not disturb the
+                end-effector.
+            velocity_regularization: Squared damping that is always applied. It trades
+                tracking accuracy for smaller joint velocities everywhere.
+            manipulability_threshold: Manipulability (product of the Jacobian's singular
+                values) below which the singularity damping starts.
+            damping: Squared damping added at a singularity. It fades in from zero at
+                *manipulability_threshold*.
+            desired_joint_config: Joint configuration that *joint_regularization* pulls
+                toward.
         """
         if joint_regularization is not None:
             self.joint_regularization = joint_regularization
