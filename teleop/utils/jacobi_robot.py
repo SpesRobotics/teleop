@@ -222,10 +222,15 @@ class JacobiRobot:
         J_pinv, joint_bias = self.__compute_regularized_jacobian_pinv(J)
         joint_velocities = J_pinv @ desired_spatial_vel + joint_bias
 
-        # Check for excessive velocities (safety)
-        if np.max(np.abs(joint_velocities)) > self.max_joint_vel:
-            print("Warning: Excessive joint velocities detected, stopping!")
-            return False
+        # A step that needs a joint faster than max_joint_vel moves in the same
+        # joint-space direction with the fastest joint at max_joint_vel. Skipping
+        # it would leave the state where it is while the target moves on, so the
+        # error would only grow and every later step would be skipped too.
+        peak_joint_velocity = np.max(np.abs(joint_velocities))
+        if peak_joint_velocity > self.max_joint_vel:
+            joint_velocities = joint_velocities * (
+                self.max_joint_vel / peak_joint_velocity
+            )
 
         # Update robot state
         self.update_state(joint_velocities, dt)
