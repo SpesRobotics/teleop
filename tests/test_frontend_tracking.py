@@ -146,6 +146,19 @@ class TestFrontendTracking(unittest.TestCase):
         self.assertFalse(messages[3]["reservedButtonA"])
         self.assertFalse(messages[3]["reservedButtonB"])
 
+    def test_system_menu_hides_controller(self):
+        messages = run_page(
+            *self.HOLDING,
+            frame(controller(1.0, move=True), blurred=True),
+            frame(controller(1.0, move=True), blurred=True, head=HEAD + 0.1),
+            frame(controller(1.5, move=True)),
+            frame(controller(1.6)),
+            frame(controller(1.7, move=True))
+        )
+        for message in messages[2:6]:
+            self.assertStopped(message)
+        self.assertMoving(messages[6], 1.7)
+
     def test_hand_takes_over(self):
         messages = run_page(
             *self.HOLDING,

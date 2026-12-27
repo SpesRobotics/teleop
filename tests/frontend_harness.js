@@ -4,6 +4,7 @@
 // Frame: {
 //   head: x position of the viewer,
 //   sources: [{ id, x (null = no pose), buttons (omit = no gamepad), handedness, targetRayMode }],
+//   blurred: a system menu is open, so the browser hides the controllers without an event,
 //   phoneMove: state of the phone UI's move button,
 //   dt: milliseconds since the previous frame (default 20),
 //   restart: end the session and start a new one before this frame,
@@ -46,6 +47,7 @@ FakeWebSocket.OPEN = FakeWebSocket.prototype.readyState = 1;
 class FakeSession {
     constructor() {
         this.inputSources = [];
+        this.connected = [];
         this.objects = {};
         this.listeners = {};
     }
@@ -57,7 +59,7 @@ class FakeSession {
     runFrame(frame, time) {
         // Like a browser: the same source stays the same object while it is connected.
         const objects = {};
-        const inputSources = (frame.sources || []).map((source) => {
+        const connected = (frame.sources || []).map((source) => {
             const object = this.objects[source.id] || { targetRaySpace: {} };
             object.handedness = source.handedness || 'right';
             object.targetRayMode = source.targetRayMode || 'tracked-pointer';
@@ -67,10 +69,11 @@ class FakeSession {
                 : null;
             return objects[source.id] = object;
         });
-        const changed = inputSources.length !== this.inputSources.length
-            || inputSources.some((source, i) => source !== this.inputSources[i]);
+        const changed = connected.length !== this.connected.length
+            || connected.some((source, i) => source !== this.connected[i]);
         this.objects = objects;
-        this.inputSources = inputSources;
+        this.connected = connected;
+        this.inputSources = frame.blurred ? [] : connected;
         if (changed) this.listeners.inputsourceschange();
 
         this.callback(time, {
