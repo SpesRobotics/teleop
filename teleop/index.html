@@ -106,16 +106,25 @@
         class TeleopJoystick {
             constructor() {
                 this.gripper = 'open';
+                this.controller = null;
+                this.needsRelease = true;
                 this.moveButtonPressed = false;
                 this.reservedButtonA = false;
                 this.reservedButtonB = false;
                 this.scale = 1.0;
             }
 
-            handleControllerInput(session, frame) {
+            handleControllerInput(session, isTracked) {
+                // Don't keep the buttons pressed if the controller is gone
+                this.moveButtonPressed = false;
+                this.reservedButtonA = false;
+                this.reservedButtonB = false;
+
+                let controller = null;
                 const inputSources = session.inputSources;
                 for (let inputSource of inputSources) {
                     if (inputSource.gamepad && inputSource.handedness === 'right') {
+                        controller = inputSource;
                         const gamepad = inputSource.gamepad;
                         if (gamepad.buttons[1] && gamepad.buttons[1].pressed) {
                             this.moveButtonPressed = true;
@@ -137,10 +146,19 @@
                         }
                     }
                 }
+
+                // If the controller was lost, the move button has to be released before moving again
+                if (!isTracked || controller !== this.controller) {
+                    this.needsRelease = true;
+                }
+                if (isTracked && !this.moveButtonPressed) {
+                    this.needsRelease = false;
+                }
+                this.controller = controller;
             }
 
             isMotionEnabled() {
-                return this.moveButtonPressed;
+                return this.moveButtonPressed && !this.needsRelease;
             }
 
             isGripperEngaged() {
@@ -295,9 +313,15 @@
                         setMessage('Click the button to start WebXR');
                     });
 
+                    // Once a controller is seen, losing it must not switch to the device pose
                     session.addEventListener('inputsourceschange', () => {
-                        isVRDevice = detectDeviceType(session);
-                        setMessage(isVRDevice ? 'VR controllers detected' : 'Using device pose');
+                        const isControllerDetected = detectDeviceType(session);
+                        isVRDevice = isVRDevice || isControllerDetected;
+                        if (isControllerDetected) {
+                            setMessage('VR controllers detected');
+                        } else {
+                            setMessage(isVRDevice ? 'VR controller lost' : 'Using device pose');
+                        }
                     });
 
                     appDom.style.display = 'block';
@@ -324,6 +348,7 @@
 
                     session.requestReferenceSpace('local-floor').then((referenceSpace) => {
                         let xrReferenceSpace = referenceSpace;
+                        let lastControllerPose = null;
 
                         function onXRFrame(time, frame) {
                             // Update FPS counter
@@ -332,17 +357,13 @@
                             let position, orientation;
 
                             if (isVRDevice) {
-                                teleopJoystick.handleControllerInput(session, frame);
                                 const controllerPose = getPoseFromInputSource(session, frame, xrReferenceSpace);
-                                if (controllerPose) {
-                                    position = controllerPose.position;
-                                    orientation = controllerPose.orientation;
-                                } else {
-                                    const viewerPose = frame.getViewerPose(xrReferenceSpace);
-                                    if (viewerPose && viewerPose.views[0]) {
-                                        position = viewerPose.views[0].transform.position;
-                                        orientation = viewerPose.views[0].transform.orientation;
-                                    }
+                                teleopJoystick.handleControllerInput(session, controllerPose !== null);
+                                // While the controller is lost, motion is disabled and its last pose is sent
+                                lastControllerPose = controllerPose || lastControllerPose;
+                                if (lastControllerPose) {
+                                    position = lastControllerPose.position;
+                                    orientation = lastControllerPose.orientation;
                                 }
                             } else {
                                 const viewerPose = frame.getViewerPose(xrReferenceSpace);
